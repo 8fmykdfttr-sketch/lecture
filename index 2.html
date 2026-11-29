@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Lecture Translator</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#777;--line:#ddd;--acc:#0a6cff}
+@media(prefers-color-scheme:dark){:root{--bg:#111;--fg:#eee;--mut:#999;--line:#333;--acc:#4d9bff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,system-ui,sans-serif;height:100vh;display:flex;flex-direction:column}
+header{display:flex;gap:8px;padding:10px;border-bottom:1px solid var(--line);flex-wrap:wrap;align-items:center}
+input,button{font-size:16px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+input{flex:1;min-width:140px}
+button{background:var(--acc);color:#fff;border:0;font-weight:600}
+button.sec{background:var(--bg);color:var(--fg);border:1px solid var(--line)}
+#live{padding:8px 12px;color:var(--mut);min-height:36px;border-bottom:1px solid var(--line);font-style:italic}
+main{flex:1;display:flex;min-height:0}
+.col{flex:1;overflow:auto;padding:12px}
+.col+.col{border-left:1px solid var(--line)}
+h2{margin:0 0 8px;font-size:15px;color:var(--mut)}
+.en{color:var(--mut);font-size:14px;margin-top:12px}
+.zh{font-size:20px;line-height:1.5}
+#notes{white-space:pre-wrap;line-height:1.7;font-size:17px}
+button.small{font-size:13px;padding:4px 10px;margin-left:8px;font-weight:500}
+.en:focus,.zh:focus{outline:2px solid var(--acc);border-radius:6px;padding:2px 4px}
+#status{font-size:13px;color:var(--mut);padding:4px 12px}
+@media(max-width:700px){main{flex-direction:column}.col+.col{border-left:0;border-top:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<header>
+  <input id="key" type="password" placeholder="Gemini API key">
+  <input id="model" value="gemini-flash-latest" style="max-width:220px">
+  <button id="go">Start</button>
+  <button id="copy" class="sec">Copy notes</button>
+</header>
+<div id="live">Press Start and allow the microphone.</div>
+<div id="status"></div>
+<main>
+  <div class="col" id="subs"><h2>Live subtitles (tap text to edit) <button id="reset" class="sec small">Reset</button></h2><div id="lines"></div></div>
+  <div class="col"><h2>Live notes (auto-updating)</h2><div id="notes"></div></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){ try { return localStorage.getItem(k) || ""; } catch(e){ return ""; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch(e){} }
+};
+$("key").value = store.get("gkey");
+$("model").value = store.get("gmodel") || "gemini-flash-latest";
+
+const NOTES_EVERY = 3;        // update notes after this many new sentences
+let running = false, rec = null;
+let sentences = [];           // English sentences
+let notes = "", notedUpTo = 0, notesBusy = false, gen = 0;
+
+async function llm(prompt){
+  const key = $("key").value.trim(), model = $("model").value.trim();
+  const url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
+  const r = await fetch(url, {
+    method: "POST",
+    headers: {"Content-Type":"application/json","x-goog-api-key":key},
+    body: JSON.stringify({contents:[{parts:[{text:prompt}]}]})
+  });
+  if(!r.ok){ throw new Error(r.status + " " + (await r.text()).slice(0,200)); }
+  const d = await r.json();
+  return (d.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("").trim();
+}
+
+function addLine(en, idx){
+  const wrap = document.createElement("div");
+  wrap.innerHTML = '<div class="en" contenteditable="true"></div><div class="zh" contenteditable="true">...</div>';
+  const enEl = wrap.firstChild;
+  enEl.textContent = en;
+  enEl.addEventListener("input", () => { sentences[idx] = enEl.textContent; });  // edits feed the notes
+  $("lines").appendChild(wrap);
+  const box = $("subs"); box.scrollTop = box.scrollHeight;
+  return wrap.lastChild;
+}
+
+async function onSentence(en){
+  const idx = sentences.length;
+  sentences.push(en);
+  const zhEl = addLine(en, idx);
+  const prev = sentences.length > 1 ? sentences[sentences.length-2] : "";
+  try {
+    const zh = await llm(
+      "Translate the final English sentence into Simplified Chinese for an MBA student. " +
+      "Use standard business/finance terminology; put the English term in brackets for key terms. " +
+      "Output only the translation.\nContext (previous sentence): " + prev + "\nSentence: " + en
+    );
+    zhEl.textContent = zh;
+  } catch(e){ zhEl.textContent = "(translation error)"; $("status").textContent = e.message; }
+  if(sentences.length - notedUpTo >= NOTES_EVERY) updateNotes();
+}
+
+async function updateNotes(){
+  if(notesBusy) return;
+  notesBusy = true;
+  const g = gen;
+  const upTo = sentences.length;
+  const fresh = sentences.slice(notedUpTo, upTo).join(" ");
+  try {
+    const out = await llm(
+      "You are a live note-taker for an MBA lecture. Merge the NEW lecture content into the CURRENT NOTES. " +
+      "Write in Simplified Chinese, grouped by topic with short headings and concise bullets. " +
+      "Keep key English terms in brackets, keep formulas and numbers, avoid repetition, fix earlier mistakes. " +
+      "Output ONLY the full updated notes.\n\nCURRENT NOTES:\n" + (notes || "(empty)") + "\n\nNEW CONTENT:\n" + fresh
+    );
+    if(g !== gen){ notesBusy = false; return; }   // reset happened while waiting
+    notes = out;
+    notedUpTo = upTo;
+    $("notes").textContent = notes;
+    $("status").textContent = "";
+  } catch(e){ $("status").textContent = "Notes error: " + e.message; }
+  notesBusy = false;
+  if(sentences.length - notedUpTo >= NOTES_EVERY) updateNotes();
+}
+
+function startRec(){
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR){ $("live").textContent = "Speech recognition not supported in this browser."; return; }
+  rec = new SR();
+  rec.lang = "en-US"; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = ev => {
+    let interim = "";
+    for(let i = ev.resultIndex; i < ev.results.length; i++){
+      const t = ev.results[i][0].transcript.trim();
+      if(ev.results[i].isFinal){ if(t) onSentence(t); }
+      else interim += t + " ";
+    }
+    $("live").textContent = interim || "Listening...";
+  };
+  rec.onerror = e => { $("status").textContent = "Mic: " + e.error; };
+  rec.onend = () => { if(running){ try { rec.start(); } catch(e){} } };  // Safari stops often; restart
+  rec.start();
+}
+
+$("go").onclick = async () => {
+  if(!running){
+    if(!$("key").value.trim()){ $("status").textContent = "Enter your Gemini API key first."; return; }
+    store.set("gkey", $("key").value.trim()); store.set("gmodel", $("model").value.trim());
+    running = true; $("go").textContent = "Stop"; $("live").textContent = "Listening...";
+    startRec();
+  } else {
+    running = false; $("go").textContent = "Start";
+    try { rec.stop(); } catch(e){}
+    $("live").textContent = "Stopped. Finalizing notes...";
+    if(sentences.length > notedUpTo){ notesBusy = false; await updateNotes(); }
+    $("live").textContent = "Done.";
+  }
+};
+
+$("reset").onclick = () => {
+  if(!confirm("Clear all subtitles and notes?")) return;
+  gen++;                                  // cancels any notes update still in flight
+  sentences = []; notes = ""; notedUpTo = 0; notesBusy = false;
+  $("lines").innerHTML = ""; $("notes").textContent = "";
+  $("status").textContent = "Reset.";
+};
+
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(notes); $("status").textContent = "Notes copied."; }
+  catch(e){ $("status").textContent = "Copy failed; long-press the notes to select."; }
+};
+</script>
+</body>
+</html>
